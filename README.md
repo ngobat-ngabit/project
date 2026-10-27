@@ -1,75 +1,47 @@
-# React + TypeScript + Vite
+# Ingenuity Inspector
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+An interactive 3D exhibit of NASA's Ingenuity Mars Helicopter, built with React, TypeScript, Vite,
+and Three.js.
 
-Currently, two official plugins are available:
+Phase 1 provides the foundational viewer: model loading, PBR environment lighting, orbit and zoom
+controls, camera reset, on-demand rendering, and clear loading/error states.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Getting started
 
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```bash
+npm install
+npm run dev
 ```
 
-You can also install [eslint-plugin-react-x](https://npmx.dev/package/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://npmx.dev/package/eslint-plugin-react-dom) for React-specific lint rules:
+Open the printed local URL. The app loads `public/models/ingenuity.glb`.
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+## Scripts
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-
+```bash
+npm run dev      # Vite development server
+npm run lint     # ESLint
+npm run build    # TypeScript build + production bundle
+npm run preview  # Preview the production build
+npx tsc --noEmit # Type check
 ```
+
+## Project structure
+
+- `src/components/IngenuityViewer.tsx` — reusable viewer, loading/error overlays, reset button.
+- `src/hooks/useThreeViewer.ts` — Three.js lifecycle, controls, render-on-demand, camera API.
+- `src/three/loadIngenuityModel.ts` — validated GLB fetch, optional Draco/Meshopt decoders, centering.
+- `src/three/cameraFit.ts` — bounding-sphere camera fit.
+- `src/three/dispose.ts` — GPU resource disposal.
+- `src/types/viewer.ts` — viewer and camera types.
+- `public/models/ingenuity.glb` — NASA 3D Resources model (see `public/models/README.md`).
+- `public/draco/` — vendored Draco decoder (see `public/draco/README.md`).
+
+## Camera API
+
+`useThreeViewer` returns `resetCamera()`, `zoomBy(factor)`, and `subscribeCameraChange(listener)`, plus
+the current phase, error state, and `retry()`.
+
+## Model credit
+
+NASA 3D Resources — Ingenuity Mars Helicopter, credit NASA/Brian E. Kumanchik. See
+`public/models/README.md` for the source URL and usage guidelines.
