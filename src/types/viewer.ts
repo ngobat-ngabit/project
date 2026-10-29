@@ -1,4 +1,4 @@
-import type { Box3, Group, PerspectiveCamera } from 'three'
+import type { Box3, Group, PerspectiveCamera, Vector3 } from 'three'
 
 export type ViewerPhase = 'loading' | 'ready' | 'error'
 
@@ -31,6 +31,8 @@ export interface ViewerCameraApi {
   resetCamera: () => void
   /** Multiply the camera distance to the orbit target. Values above 1 zoom out, below 1 zoom in. */
   zoomBy: (factor: number) => void
+  /** Gently orbit toward a world-space anchor. Manual camera input cancels the motion. */
+  focusCamera: (worldPosition: Vector3) => void
   /** Subscribe to camera and viewport changes. Returns an unsubscribe function. */
   subscribeCameraChange: (listener: CameraChangeListener) => () => void
 }

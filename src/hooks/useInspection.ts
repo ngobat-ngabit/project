@@ -17,12 +17,22 @@ import {
   type Annotation,
   type AnnotationAnchor,
 } from '../data/annotations'
+import {
+  layoutCards,
+  layoutHasLineCrossings,
+  layoutHasOverlaps,
+  type CardLayoutItem,
+  type CardLayoutResult,
+} from '../layout/cardLayout'
+import { projectModelBounds, projectWorldPoint } from '../three/projection'
 import type { CameraChangeListener, ViewerSceneHandle } from '../types/viewer'
 
 const CLICK_MOVEMENT_THRESHOLD_PX = 6
 const HOTSPOT_HIT_RADIUS_PX = 26
 const OCCLUSION_DEBOUNCE_MS = 140
 const OCCLUSION_EPSILON_RATIO = 0.0015
+const MAX_FLOATING_CARDS = 4
+const POSITION_EPSILON_PX = 0.1
 
 interface RuntimeAnchor {
   annotation: Annotation
@@ -36,8 +46,133 @@ interface ScreenPosition {
   visible: boolean
 }
 
+interface HotspotStyleState {
+  element: HTMLButtonElement
+  x: number
+  y: number
+  visible: boolean
+}
+
+interface CardStyleState {
+  element: HTMLElement
+  transform: string
+  visible: boolean
+}
+
+interface LineStyleState {
+  element: SVGLineElement
+  display: string
+  x1: string
+  y1: string
+  x2: string
+  y2: string
+}
+
+function setHotspotStyle(
+  cache: Map<string, HotspotStyleState>,
+  anchorId: string,
+  element: HTMLButtonElement,
+  x: number,
+  y: number,
+  visible: boolean,
+): void {
+  const previous = cache.get(anchorId)
+  const sameElement = previous?.element === element
+
+  if (!visible) {
+    if (!sameElement || previous.visible) {
+      element.style.visibility = 'hidden'
+      cache.set(anchorId, { element, x, y, visible })
+    }
+    return
+  }
+
+  if (!sameElement || !previous.visible) {
+    element.style.visibility = 'visible'
+  }
+
+  if (
+    !sameElement ||
+    Math.abs(previous.x - x) >= POSITION_EPSILON_PX ||
+    Math.abs(previous.y - y) >= POSITION_EPSILON_PX
+  ) {
+    element.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`
+  }
+
+  cache.set(anchorId, { element, x, y, visible })
+}
+
+function setCardStyle(
+  cache: Map<string, CardStyleState>,
+  annotationId: string,
+  element: HTMLElement,
+  transform: string,
+  visible: boolean,
+): void {
+  const previous = cache.get(annotationId)
+  const sameElement = previous?.element === element
+
+  if (!sameElement || previous.visible !== visible) {
+    element.style.visibility = visible ? 'visible' : 'hidden'
+  }
+
+  if (!sameElement || previous.transform !== transform) {
+    element.style.transform = transform
+  }
+
+  cache.set(annotationId, { element, transform, visible })
+}
+
+function setLineStyle(
+  cache: Map<string, LineStyleState>,
+  annotationId: string,
+  element: SVGLineElement,
+  x1: number | null,
+  y1: number,
+  x2: number,
+  y2: number,
+): void {
+  const previous = cache.get(annotationId)
+  const sameElement = previous?.element === element
+
+  if (x1 === null) {
+    if (!sameElement || previous.display !== 'none') {
+      element.style.display = 'none'
+      cache.set(annotationId, {
+        element,
+        display: 'none',
+        x1: '',
+        y1: '',
+        x2: '',
+        y2: '',
+      })
+    }
+    return
+  }
+
+  const next = {
+    display: '',
+    x1: x1.toFixed(1),
+    y1: y1.toFixed(1),
+    x2: x2.toFixed(1),
+    y2: y2.toFixed(1),
+  }
+
+  if (!sameElement || previous.display !== next.display) {
+    element.style.display = next.display
+  }
+
+  if (!sameElement || previous.x1 !== next.x1) element.setAttribute('x1', next.x1)
+  if (!sameElement || previous.y1 !== next.y1) element.setAttribute('y1', next.y1)
+  if (!sameElement || previous.x2 !== next.x2) element.setAttribute('x2', next.x2)
+  if (!sameElement || previous.y2 !== next.y2) element.setAttribute('y2', next.y2)
+
+  cache.set(annotationId, { element, ...next })
+}
+
 export interface OpenAnnotationCard {
   annotation: Annotation
+  anchor: AnnotationAnchor
   anchorId: string
 }
 
@@ -47,9 +182,14 @@ export interface InspectionController {
   occludedAnchorIds: ReadonlySet<string>
   activeAnnotationId: string | null
   hasOpenCards: boolean
+  exploredCount: number
+  totalCount: number
+  annotationsVisible: boolean
+  cardOverflow: boolean
   selectAnchor: (annotationId: string, anchorId: string) => void
   closeCard: (annotationId: string) => void
   resetInspection: () => void
+  toggleAnnotations: () => void
   refreshOverlay: () => void
   setHotspotRef: (anchorId: string, element: HTMLButtonElement | null) => void
   setCardRef: (annotationId: string, element: HTMLElement | null) => void
@@ -58,8 +198,10 @@ export interface InspectionController {
 
 interface UseInspectionOptions {
   enabled: boolean
+  compact: boolean
   getScene: () => ViewerSceneHandle | null
   subscribeCameraChange: (listener: CameraChangeListener) => () => void
+  focusCamera: (worldPosition: Vector3) => void
   stageRef: RefObject<HTMLDivElement | null>
 }
 
@@ -78,8 +220,10 @@ function normalizedToLocal(
 
 export function useInspection({
   enabled,
+  compact,
   getScene,
   subscribeCameraChange,
+  focusCamera,
   stageRef,
 }: UseInspectionOptions): InspectionController {
   const [openCardsById, setOpenCardsById] = useState<Record<string, string>>({})
@@ -87,21 +231,51 @@ export function useInspection({
   const [occludedAnchorIds, setOccludedAnchorIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
+  const [exploredAnnotationIds, setExploredAnnotationIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+  const [annotationsVisible, setAnnotationsVisible] = useState(true)
+  const [layoutFallback, setLayoutFallback] = useState(false)
 
   const runtimeAnchorsRef = useRef<RuntimeAnchor[]>([])
   const hotspotElementsRef = useRef(new Map<string, HTMLButtonElement>())
   const cardElementsRef = useRef(new Map<string, HTMLElement>())
   const lineElementsRef = useRef(new Map<string, SVGLineElement>())
   const screenPositionsRef = useRef(new Map<string, ScreenPosition>())
+  const placementsRef = useRef(new Map<string, CardLayoutResult>())
+  const hotspotStylesRef = useRef(new Map<string, HotspotStyleState>())
+  const cardStylesRef = useRef(new Map<string, CardStyleState>())
+  const lineStylesRef = useRef(new Map<string, LineStyleState>())
   const openCardsRef = useRef<Record<string, string>>({})
   const overlayFrameRef = useRef<number | null>(null)
   const occlusionTimerRef = useRef<number | null>(null)
   const cardResizeObserverRef = useRef<ResizeObserver | null>(null)
   const raycasterRef = useRef(new Raycaster())
   const worldPositionRef = useRef(new Vector3())
+  const focusPositionRef = useRef(new Vector3())
   const viewPositionRef = useRef(new Vector3())
   const projectedPositionRef = useRef(new Vector3())
   const directionRef = useRef(new Vector3())
+  const modelCornerRef = useRef(new Vector3())
+
+  const visibleOpenCardsById = useMemo<Record<string, string>>(() => {
+    if (!compact) {
+      return openCardsById
+    }
+
+    if (!activeAnnotationId) {
+      return {}
+    }
+
+    const anchorId = openCardsById[activeAnnotationId]
+
+    return anchorId ? { [activeAnnotationId]: anchorId } : {}
+  }, [activeAnnotationId, compact, openCardsById])
+
+  const cardOverflow =
+    !compact &&
+    (layoutFallback ||
+      Object.keys(visibleOpenCardsById).length > MAX_FLOATING_CARDS)
 
   const updateOverlay = useCallback(() => {
     overlayFrameRef.current = null
@@ -112,13 +286,19 @@ export function useInspection({
       return
     }
 
-    const stageRect = stage.getBoundingClientRect()
-    const width = Math.max(stageRect.width, 1)
-    const height = Math.max(stageRect.height, 1)
+    const width = Math.max(stage.clientWidth, 1)
+    const height = Math.max(stage.clientHeight, 1)
     const camera = scene.camera
     const worldPosition = worldPositionRef.current
     const viewPosition = viewPositionRef.current
     const projectedPosition = projectedPositionRef.current
+    const openEntries = Object.entries(openCardsRef.current).sort(
+      ([firstId], [secondId]) => {
+        if (firstId === activeAnnotationId) return -1
+        if (secondId === activeAnnotationId) return 1
+        return 0
+      },
+    )
 
     camera.updateMatrixWorld()
 
@@ -133,71 +313,152 @@ export function useInspection({
       }
 
       runtime.object.getWorldPosition(worldPosition)
-      viewPosition.copy(worldPosition).applyMatrix4(camera.matrixWorldInverse)
+      const projected = projectWorldPoint(
+        worldPosition,
+        camera,
+        { width, height },
+        viewPosition,
+        projectedPosition,
+      )
 
-      if (viewPosition.z >= -camera.near) {
-        element.style.visibility = 'hidden'
-        positions.set(runtime.anchor.id, { x: 0, y: 0, visible: false })
-        continue
-      }
-
-      projectedPosition.copy(viewPosition).applyMatrix4(camera.projectionMatrix)
-      const x = (projectedPosition.x * 0.5 + 0.5) * width
-      const y = (-projectedPosition.y * 0.5 + 0.5) * height
-
-      element.style.visibility = 'visible'
-      element.style.transform = `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%)`
-      positions.set(runtime.anchor.id, { x, y, visible: true })
+      setHotspotStyle(
+        hotspotStylesRef.current,
+        runtime.anchor.id,
+        element,
+        projected.x,
+        projected.y,
+        projected.visible,
+      )
+      positions.set(runtime.anchor.id, {
+        x: projected.x,
+        y: projected.y,
+        visible: projected.visible,
+      })
     }
 
-    for (const [annotationId, anchorId] of Object.entries(openCardsRef.current)) {
-      const line = lineElementsRef.current.get(annotationId)
-      const anchorPosition = positions.get(anchorId)
-      const card = cardElementsRef.current.get(annotationId)
+    if (compact || openEntries.length > MAX_FLOATING_CARDS) {
+      placementsRef.current.clear()
 
-      if (!line) {
-        continue
+      for (const [annotationId] of openEntries) {
+        const card = cardElementsRef.current.get(annotationId)
+
+        if (!card) {
+          continue
+        }
+
+        setCardStyle(cardStylesRef.current, annotationId, card, '', true)
+      }
+    } else {
+      const modelBounds = projectModelBounds(
+        scene.bounds,
+        camera,
+        { width, height },
+        modelCornerRef.current,
+      )
+      const layoutItems: CardLayoutItem[] = []
+
+      for (const [annotationId, anchorId] of openEntries) {
+        const card = cardElementsRef.current.get(annotationId)
+        const anchorPosition = positions.get(anchorId)
+
+        if (
+          !card ||
+          !anchorPosition?.visible ||
+          card.offsetWidth <= 0 ||
+          card.offsetHeight <= 0
+        ) {
+          continue
+        }
+
+        layoutItems.push({
+          id: annotationId,
+          anchor: { x: anchorPosition.x, y: anchorPosition.y },
+          width: card.offsetWidth,
+          height: card.offsetHeight,
+        })
       }
 
-      if (!anchorPosition?.visible || !card) {
-        line.style.display = 'none'
-        continue
-      }
+      const placements = layoutCards({
+        cards: layoutItems,
+        viewport: { width, height },
+        modelBounds,
+      })
+      const invalidLayout =
+        placements.length !== openEntries.length ||
+        placements.some((placement) => !placement.valid) ||
+        layoutHasOverlaps(placements) ||
+        layoutHasLineCrossings(placements)
 
-      const cardRect = card.getBoundingClientRect()
-      const cardLeft = cardRect.left - stageRect.left
-      const cardTop = cardRect.top - stageRect.top
-      const cardRight = cardLeft + cardRect.width
-      const cardBottom = cardTop + cardRect.height
+      setLayoutFallback(invalidLayout)
 
-      const candidates = [
-        { x: cardLeft, y: cardTop + cardRect.height / 2 },
-        { x: cardRight, y: cardTop + cardRect.height / 2 },
-        { x: cardLeft + cardRect.width / 2, y: cardTop },
-        { x: cardLeft + cardRect.width / 2, y: cardBottom },
-      ]
-      let endpoint = candidates[0]
-      let nearestDistance = Number.POSITIVE_INFINITY
+      if (invalidLayout) {
+        placementsRef.current.clear()
 
-      for (const candidate of candidates) {
-        const distance = Math.hypot(
-          candidate.x - anchorPosition.x,
-          candidate.y - anchorPosition.y,
+        for (const [annotationId] of openEntries) {
+          const card = cardElementsRef.current.get(annotationId)
+
+          if (!card) {
+            continue
+          }
+
+          // The rail class takes over on the next render. Keep the cards
+          // hidden in the meantime instead of flashing an overlapping layout.
+          setCardStyle(cardStylesRef.current, annotationId, card, '', false)
+        }
+      } else {
+        placementsRef.current = new Map(
+          placements.map((placement) => [placement.id, placement]),
         )
 
-        if (distance < nearestDistance) {
-          nearestDistance = distance
-          endpoint = candidate
+        for (const placement of placements) {
+          const card = cardElementsRef.current.get(placement.id)
+
+          if (!card) {
+            continue
+          }
+
+          setCardStyle(
+            cardStylesRef.current,
+            placement.id,
+            card,
+            `translate3d(${placement.x}px, ${placement.y}px, 0)`,
+            true,
+          )
         }
       }
-
-      line.style.display = ''
-      line.setAttribute('x1', anchorPosition.x.toFixed(1))
-      line.setAttribute('y1', anchorPosition.y.toFixed(1))
-      line.setAttribute('x2', endpoint.x.toFixed(1))
-      line.setAttribute('y2', endpoint.y.toFixed(1))
     }
-  }, [getScene, stageRef])
+
+    if (!compact && openEntries.length <= MAX_FLOATING_CARDS) {
+      for (const [annotationId, anchorId] of openEntries) {
+        const line = lineElementsRef.current.get(annotationId)
+        const anchorPosition = positions.get(anchorId)
+        const placement = placementsRef.current.get(annotationId)
+
+        if (!line) {
+          continue
+        }
+
+        if (!anchorPosition?.visible || !placement) {
+          setLineStyle(lineStylesRef.current, annotationId, line, null, 0, 0, 0)
+          continue
+        }
+
+        setLineStyle(
+          lineStylesRef.current,
+          annotationId,
+          line,
+          anchorPosition.x,
+          anchorPosition.y,
+          placement.lineEnd.x,
+          placement.lineEnd.y,
+        )
+      }
+    } else {
+      for (const [annotationId, line] of lineElementsRef.current) {
+        setLineStyle(lineStylesRef.current, annotationId, line, null, 0, 0, 0)
+      }
+    }
+  }, [activeAnnotationId, compact, getScene, stageRef])
 
   const scheduleOverlayUpdate = useCallback(() => {
     if (overlayFrameRef.current !== null) {
@@ -351,9 +612,50 @@ export function useInspection({
   }, [enabled, scheduleOcclusion, scheduleOverlayUpdate, subscribeCameraChange])
 
   useEffect(() => {
-    openCardsRef.current = openCardsById
+    if (!enabled) {
+      return
+    }
+
+    const stage = stageRef.current
+
+    if (!stage) {
+      return
+    }
+
+    const observer = new ResizeObserver(() => {
+      scheduleOverlayUpdate()
+    })
+    observer.observe(stage)
+
+    return () => {
+      observer.disconnect()
+    }
+  }, [enabled, scheduleOverlayUpdate, stageRef])
+
+  useEffect(() => {
+    const handleViewportChange = () => {
+      if (!document.hidden) {
+        scheduleOverlayUpdate()
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleViewportChange)
+    window.addEventListener('orientationchange', handleViewportChange)
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleViewportChange)
+      window.removeEventListener('orientationchange', handleViewportChange)
+    }
+  }, [scheduleOverlayUpdate])
+
+  useEffect(() => {
+    openCardsRef.current = visibleOpenCardsById
     scheduleOverlayUpdate()
-  }, [openCardsById, scheduleOverlayUpdate])
+  }, [scheduleOverlayUpdate, visibleOpenCardsById])
+
+  useEffect(() => {
+    scheduleOverlayUpdate()
+  }, [annotationsVisible, cardOverflow, compact, scheduleOverlayUpdate])
 
   useEffect(() => {
     const observer = new ResizeObserver(() => {
@@ -374,6 +676,16 @@ export function useInspection({
   const selectAnchor = useCallback(
     (annotationId: string, anchorId: string) => {
       setOpenCardsById((previous) => {
+        if (compact) {
+          const entries = Object.entries(previous)
+
+          if (entries.length === 1 && previous[annotationId] === anchorId) {
+            return previous
+          }
+
+          return { [annotationId]: anchorId }
+        }
+
         if (previous[annotationId] === anchorId) {
           return previous
         }
@@ -381,6 +693,24 @@ export function useInspection({
         return { ...previous, [annotationId]: anchorId }
       })
       setActiveAnnotationId(annotationId)
+      setExploredAnnotationIds((previous) => {
+        if (previous.has(annotationId)) {
+          return previous
+        }
+
+        const next = new Set(previous)
+        next.add(annotationId)
+        return next
+      })
+
+      const runtime = runtimeAnchorsRef.current.find(
+        (entry) => entry.anchor.id === anchorId,
+      )
+
+      if (runtime) {
+        runtime.object.getWorldPosition(focusPositionRef.current)
+        focusCamera(focusPositionRef.current)
+      }
 
       window.requestAnimationFrame(() => {
         hotspotElementsRef.current
@@ -389,7 +719,7 @@ export function useInspection({
         scheduleOverlayUpdate()
       })
     },
-    [scheduleOverlayUpdate],
+    [compact, focusCamera, scheduleOverlayUpdate],
   )
 
   useEffect(() => {
@@ -514,8 +844,11 @@ export function useInspection({
   const closeCard = useCallback(
     (annotationId: string) => {
       const anchorId = openCardsRef.current[annotationId]
-      const nextOpenCards = { ...openCardsRef.current }
-      delete nextOpenCards[annotationId]
+      const nextOpenCards = compact ? {} : { ...openCardsRef.current }
+
+      if (!compact) {
+        delete nextOpenCards[annotationId]
+      }
 
       setOpenCardsById(nextOpenCards)
       setActiveAnnotationId((current) => {
@@ -537,14 +870,19 @@ export function useInspection({
 
       scheduleOverlayUpdate()
     },
-    [scheduleOverlayUpdate],
+    [compact, scheduleOverlayUpdate],
   )
 
   const resetInspection = useCallback(() => {
     setOpenCardsById({})
     setActiveAnnotationId(null)
+    setExploredAnnotationIds(new Set())
     scheduleOverlayUpdate()
   }, [scheduleOverlayUpdate])
+
+  const toggleAnnotations = useCallback(() => {
+    setAnnotationsVisible((current) => !current)
+  }, [])
 
   useEffect(() => {
     if (!activeAnnotationId) {
@@ -557,7 +895,19 @@ export function useInspection({
       }
 
       event.preventDefault()
-      closeCard(activeAnnotationId)
+
+      const focusedCardId =
+        event.target instanceof Element
+          ? event.target.closest<HTMLElement>('.annotation-card')?.dataset.annotationId
+          : undefined
+      const annotationId =
+        focusedCardId && openCardsRef.current[focusedCardId]
+          ? focusedCardId
+          : activeAnnotationId
+
+      if (annotationId) {
+        closeCard(annotationId)
+      }
     }
 
     window.addEventListener('keydown', handleKeyDown)
@@ -573,6 +923,7 @@ export function useInspection({
         hotspotElementsRef.current.set(anchorId, element)
       } else {
         hotspotElementsRef.current.delete(anchorId)
+        hotspotStylesRef.current.delete(anchorId)
       }
 
       scheduleOverlayUpdate()
@@ -597,6 +948,7 @@ export function useInspection({
         cardResizeObserverRef.current?.observe(element)
       } else {
         cardElementsRef.current.delete(annotationId)
+        cardStylesRef.current.delete(annotationId)
       }
 
       scheduleOverlayUpdate()
@@ -610,6 +962,7 @@ export function useInspection({
         lineElementsRef.current.set(annotationId, element)
       } else {
         lineElementsRef.current.delete(annotationId)
+        lineStylesRef.current.delete(annotationId)
       }
 
       scheduleOverlayUpdate()
@@ -620,15 +973,22 @@ export function useInspection({
   const openCards = useMemo<OpenAnnotationCard[]>(
     () =>
       annotations.flatMap((annotation) => {
-        const anchorId = openCardsById[annotation.id]
-        return anchorId ? [{ annotation, anchorId }] : []
+        const anchorId = visibleOpenCardsById[annotation.id]
+
+        if (!anchorId) {
+          return []
+        }
+
+        const anchor = annotation.anchors.find((entry) => entry.id === anchorId)
+
+        return anchor ? [{ annotation, anchor, anchorId }] : []
       }),
-    [openCardsById],
+    [visibleOpenCardsById],
   )
 
   const selectedAnchorIds = useMemo(
-    () => new Set(Object.values(openCardsById)),
-    [openCardsById],
+    () => new Set(Object.values(visibleOpenCardsById)),
+    [visibleOpenCardsById],
   )
 
   useEffect(() => {
@@ -651,9 +1011,14 @@ export function useInspection({
     occludedAnchorIds,
     activeAnnotationId,
     hasOpenCards: openCards.length > 0,
+    exploredCount: exploredAnnotationIds.size,
+    totalCount: annotations.length,
+    annotationsVisible,
+    cardOverflow,
     selectAnchor,
     closeCard,
     resetInspection,
+    toggleAnnotations,
     refreshOverlay: scheduleOverlayUpdate,
     setHotspotRef,
     setCardRef,

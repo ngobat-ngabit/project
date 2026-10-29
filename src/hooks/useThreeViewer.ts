@@ -8,6 +8,7 @@ import {
   MathUtils,
   PerspectiveCamera,
   PMREMGenerator,
+  Raycaster,
   Scene,
   SRGBColorSpace,
   Vector3,
@@ -18,6 +19,7 @@ import {
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js'
 import { getFitDistance, placeCamera } from '../three/cameraFit'
+import { getFocusDirection, getFocusDistance } from '../three/cameraFocus'
 import { disposeObject3D } from '../three/dispose'
 import { getViewerErrorInfo, ViewerError } from '../three/errors'
 import { loadIngenuityModel } from '../three/loadIngenuityModel'
@@ -31,17 +33,28 @@ import type {
 
 const CAMERA_FOV = 40
 const INITIAL_DIRECTION = new Vector3(0.62, 0.38, 1).normalize()
-const BACKGROUND_COLOR = '#e9ebee'
+const BACKGROUND_COLOR = '#f1f3f5'
 const DAMPING_FACTOR = 0.08
 const MIN_DISTANCE_RATIO = 1.15
 const MAX_DISTANCE_RATIO = 8
 const PIXEL_RATIO_CAP = 2
 const MIN_POLAR_ANGLE = 0.08
 const MAX_POLAR_ANGLE = Math.PI - 0.08
+const CAMERA_FOCUS_DURATION_MS = 520
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 
 interface ViewerController {
   resetCamera: () => void
   zoomBy: (factor: number) => void
+  focusCamera: (worldPosition: Vector3) => void
+}
+
+interface CameraTransition {
+  startedAt: number
+  fromDirection: Vector3
+  toDirection: Vector3
+  fromDistance: number
+  toDistance: number
 }
 
 interface ViewerState {
@@ -80,6 +93,10 @@ export function useThreeViewer(
     controllerRef.current?.zoomBy(factor)
   }, [])
 
+  const focusCamera = useCallback((worldPosition: Vector3) => {
+    controllerRef.current?.focusCamera(worldPosition)
+  }, [])
+
   const retry = useCallback(() => {
     setViewerState({ phase: 'loading', error: null })
     setAttempt((current) => current + 1)
@@ -102,9 +119,25 @@ export function useThreeViewer(
     let modelRoot: Group | null = null
     let frameId = 0
     let resizeObserver: ResizeObserver | null = null
+    let intersectionObserver: IntersectionObserver | null = null
     let ready = false
     let contextLost = false
+    let documentVisible = !document.hidden
+    let stageVisible = true
     let modelRadius = 0
+    let cameraTransition: CameraTransition | null = null
+    const transitionDirection = new Vector3()
+
+    function canRender(): boolean {
+      return !disposed && !contextLost && documentVisible && stageVisible
+    }
+
+    function cancelFrame(): void {
+      if (frameId !== 0) {
+        window.cancelAnimationFrame(frameId)
+        frameId = 0
+      }
+    }
 
     function emitCameraChange(): void {
       for (const listener of listenersRef.current) {
@@ -114,24 +147,64 @@ export function useThreeViewer(
 
     function renderFrame(): void {
       frameId = 0
-      if (disposed || contextLost || !renderer || !camera || !controls || !scene) {
+      if (!canRender() || !renderer || !camera || !controls || !scene) {
         return
+      }
+
+      let transitionActive = false
+
+      if (cameraTransition) {
+        const progress = MathUtils.smoothstep(
+          (performance.now() - cameraTransition.startedAt) /
+            CAMERA_FOCUS_DURATION_MS,
+          0,
+          1,
+        )
+        const direction = transitionDirection
+          .copy(cameraTransition.fromDirection)
+          .lerp(cameraTransition.toDirection, progress)
+          .normalize()
+        const distance = MathUtils.lerp(
+          cameraTransition.fromDistance,
+          cameraTransition.toDistance,
+          progress,
+        )
+
+        placeCamera(camera, controls.target, direction, distance)
+        transitionActive = progress < 1
+
+        if (!transitionActive) {
+          cameraTransition = null
+        }
+
+        emitCameraChange()
       }
 
       const dampingActive = controls.update()
       renderer.render(scene, camera)
 
-      if (dampingActive) {
+      if (dampingActive || transitionActive) {
         requestFrame()
       }
     }
 
     function requestFrame(): void {
-      if (disposed || contextLost || frameId !== 0) {
+      if (!canRender() || frameId !== 0) {
         return
       }
 
       frameId = window.requestAnimationFrame(renderFrame)
+    }
+
+    function handleVisibilityChange(): void {
+      documentVisible = !document.hidden
+
+      if (documentVisible) {
+        requestFrame()
+      } else {
+        cameraTransition = null
+        cancelFrame()
+      }
     }
 
     function handleControlsChange(): void {
@@ -146,6 +219,8 @@ export function useThreeViewer(
       }
 
       contextLost = true
+      cameraTransition = null
+      cancelFrame()
       setViewerState({
         phase: 'error',
         error: {
@@ -157,13 +232,26 @@ export function useThreeViewer(
     }
 
     function handleContextRestored(): void {
-      requestFrame()
+      if (disposed) {
+        return
+      }
+
+      contextLost = false
+
+      if (ready) {
+        setViewerState({ phase: 'ready', error: null })
+        requestFrame()
+      }
     }
 
     function showError(info: ViewerErrorInfo): void {
       if (!disposed) {
         setViewerState({ phase: 'error', error: info })
       }
+    }
+
+    function cancelCameraTransition(): void {
+      cameraTransition = null
     }
 
     function applyCameraDistance(direction: Vector3, distance: number): void {
@@ -173,9 +261,64 @@ export function useThreeViewer(
 
       const dampingEnabled = controls.enableDamping
       controls.enableDamping = false
+      // Flush any residual damping from a prior drag before applying the new
+      // camera transform; otherwise the first reset can drift by a subpixel.
+      controls.update()
       placeCamera(camera, controls.target, direction, distance)
       controls.update()
       controls.enableDamping = dampingEnabled
+    }
+
+    function focusCameraOn(worldPosition: Vector3): void {
+      if (!ready || !canRender() || !camera || !controls) {
+        return
+      }
+
+      if (window.matchMedia(REDUCED_MOTION_QUERY).matches) {
+        return
+      }
+
+      cancelCameraTransition()
+
+      const dampingEnabled = controls.enableDamping
+      controls.enableDamping = false
+      controls.update()
+      controls.enableDamping = dampingEnabled
+
+      const offset = camera.position.clone().sub(controls.target)
+      const currentDistance = offset.length()
+
+      if (currentDistance <= 0.000001) {
+        return
+      }
+
+      const fromDirection = offset.multiplyScalar(1 / currentDistance)
+      const toDirection = getFocusDirection(
+        worldPosition,
+        controls.target,
+        fromDirection,
+      )
+      const toDistance = getFocusDistance(
+        currentDistance,
+        getFitDistance(camera, modelRadius),
+        controls.minDistance,
+      )
+
+      if (
+        toDirection.distanceToSquared(fromDirection) < 0.00000001 &&
+        Math.abs(toDistance - currentDistance) < 0.0001
+      ) {
+        return
+      }
+
+      cameraTransition = {
+        startedAt: performance.now(),
+        fromDirection: fromDirection.clone(),
+        toDirection,
+        fromDistance: currentDistance,
+        toDistance,
+      }
+      requestFrame()
     }
 
     function ensureVisible(): void {
@@ -208,6 +351,8 @@ export function useThreeViewer(
         return
       }
 
+      cancelCameraTransition()
+
       const width = Math.max(container.clientWidth, 1)
       const height = Math.max(container.clientHeight, 1)
 
@@ -226,6 +371,7 @@ export function useThreeViewer(
         return
       }
 
+      cancelCameraTransition()
       applyCameraDistance(INITIAL_DIRECTION.clone(), getFitDistance(camera, modelRadius))
       emitCameraChange()
       requestFrame()
@@ -239,6 +385,8 @@ export function useThreeViewer(
       if (!Number.isFinite(factor) || factor <= 0) {
         return
       }
+
+      cancelCameraTransition()
 
       const offset = camera.position.clone().sub(controls.target)
       const currentDistance = offset.length()
@@ -332,9 +480,16 @@ export function useThreeViewer(
 
         const pmremGenerator = new PMREMGenerator(renderer)
         const roomEnvironment = new RoomEnvironment()
+        const checkShaderErrors = renderer.debug.checkShaderErrors
+
         try {
+          // Some ANGLE drivers emit benign precision warnings for the PMREM
+          // shaders. Keep shader checks for the model materials, but not this
+          // one-time environment pass.
+          renderer.debug.checkShaderErrors = false
           environmentTarget = pmremGenerator.fromScene(roomEnvironment, 0.04)
         } finally {
+          renderer.debug.checkShaderErrors = checkShaderErrors
           disposeObject3D(roomEnvironment)
           pmremGenerator.dispose()
         }
@@ -360,6 +515,7 @@ export function useThreeViewer(
         controls.maxPolarAngle = MAX_POLAR_ANGLE
         controls.target.set(0, 0, 0)
         controls.addEventListener('change', handleControlsChange)
+        controls.addEventListener('start', cancelCameraTransition)
 
         resizeObserver = new ResizeObserver(resize)
         resizeObserver.observe(container)
@@ -391,12 +547,23 @@ export function useThreeViewer(
         controllerRef.current = {
           resetCamera: resetCameraView,
           zoomBy: zoomCameraBy,
+          focusCamera: focusCameraOn,
         }
         sceneHandleRef.current = {
           camera,
           modelRoot,
           canvas: renderer.domElement,
           bounds: new Box3().setFromObject(modelRoot),
+        }
+
+        if (import.meta.env.DEV) {
+          Object.assign(window, {
+            __ingenuityDebug: {
+              handle: sceneHandleRef.current,
+              Raycaster,
+              Vector3,
+            },
+          })
         }
 
         resize()
@@ -413,16 +580,40 @@ export function useThreeViewer(
 
     void initialise()
 
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
+    if ('IntersectionObserver' in window) {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          if (disposed) {
+            return
+          }
+
+          stageVisible = entries[0]?.isIntersecting ?? true
+
+          if (stageVisible) {
+            requestFrame()
+          } else {
+            cameraTransition = null
+            cancelFrame()
+          }
+        },
+        { threshold: 0.01 },
+      )
+      intersectionObserver.observe(container)
+    }
+
     return () => {
       disposed = true
       abortController.abort()
       controllerRef.current = null
       sceneHandleRef.current = null
+      cameraTransition = null
 
-      if (frameId !== 0) {
-        window.cancelAnimationFrame(frameId)
-        frameId = 0
-      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+      intersectionObserver?.disconnect()
+
+      cancelFrame()
 
       resizeObserver?.disconnect()
 
@@ -432,12 +623,14 @@ export function useThreeViewer(
       }
 
       controls?.removeEventListener('change', handleControlsChange)
+      controls?.removeEventListener('start', cancelCameraTransition)
       controls?.dispose()
 
       if (modelRoot) {
         disposeObject3D(modelRoot)
       }
 
+      scene?.clear()
       environmentTarget?.dispose()
       renderer?.dispose()
       renderer?.domElement.remove()
@@ -450,6 +643,7 @@ export function useThreeViewer(
     retry,
     resetCamera,
     zoomBy,
+    focusCamera,
     subscribeCameraChange,
     getScene,
   }

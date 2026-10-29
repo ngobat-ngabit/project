@@ -1,12 +1,15 @@
+import { useEffect } from 'react'
 import { annotations, CATEGORY_LABELS } from '../data/annotations'
 import type { InspectionController, OpenAnnotationCard } from '../hooks/useInspection'
 
 interface HotspotLayerProps {
   inspection: InspectionController
+  compact: boolean
 }
 
 interface AnnotationCardsProps {
   inspection: InspectionController
+  compact: boolean
 }
 
 function AnnotationCard({
@@ -27,6 +30,7 @@ function AnnotationCard({
     <article
       className={`annotation-card${active ? ' annotation-card--active' : ''}`}
       aria-labelledby={titleId}
+      data-annotation-id={annotation.id}
       ref={(element) => {
         inspection.setCardRef(annotation.id, element)
       }}
@@ -50,6 +54,15 @@ function AnnotationCard({
       <h2 className="annotation-card__title" id={titleId}>
         {annotation.title}
       </h2>
+      <p
+        className={`annotation-card__anchor${
+          card.anchor.representative
+            ? ' annotation-card__anchor--representative'
+            : ''
+        }`}
+      >
+        {card.anchor.anchorNote}
+      </p>
       <p className="annotation-card__description">{annotation.description}</p>
 
       <p className="annotation-card__sources">
@@ -74,32 +87,44 @@ function AnnotationCard({
   )
 }
 
-export function HotspotLayer({ inspection }: HotspotLayerProps) {
+export function HotspotLayer({ inspection, compact }: HotspotLayerProps) {
   return (
-    <div className="ingenuity-viewer__annotations">
-      <svg
-        className="ingenuity-viewer__connector-lines"
-        aria-hidden="true"
-        focusable="false"
-      >
-        {inspection.openCards.map(({ annotation }) => (
-          <line
-            key={annotation.id}
-            className="ingenuity-viewer__connector-line"
-            ref={(element) => {
-              inspection.setLineRef(annotation.id, element)
-            }}
-          />
-        ))}
-      </svg>
+    <div
+      className={`ingenuity-viewer__annotations${
+        compact ? ' ingenuity-viewer__annotations--compact' : ''
+      }`}
+    >
+      {compact || inspection.cardOverflow ? null : (
+        <svg
+          className="ingenuity-viewer__connector-lines"
+          aria-hidden="true"
+          focusable="false"
+        >
+          {inspection.openCards.map(({ annotation }) => (
+            <line
+              key={annotation.id}
+              className={`ingenuity-viewer__connector-line${
+                annotation.id === inspection.activeAnnotationId
+                  ? ' ingenuity-viewer__connector-line--active'
+                  : ''
+              }`}
+              ref={(element) => {
+                inspection.setLineRef(annotation.id, element)
+              }}
+            />
+          ))}
+        </svg>
+      )}
 
       {annotations.flatMap((annotation) =>
         annotation.anchors.map((anchor) => {
           const selected = inspection.selectedAnchorIds.has(anchor.id)
+          const active = annotation.id === inspection.activeAnnotationId
           const occluded = inspection.occludedAnchorIds.has(anchor.id)
           const classNames = [
             'ingenuity-viewer__hotspot',
             selected ? 'ingenuity-viewer__hotspot--selected' : '',
+            active ? 'ingenuity-viewer__hotspot--active' : '',
             occluded ? 'ingenuity-viewer__hotspot--occluded' : '',
           ]
             .filter(Boolean)
@@ -112,15 +137,22 @@ export function HotspotLayer({ inspection }: HotspotLayerProps) {
               className={classNames}
               aria-label={`${annotation.title}: ${anchor.label}`}
               aria-pressed={selected}
+              aria-expanded={active}
               data-anchor-id={anchor.id}
               ref={(element) => {
                 inspection.setHotspotRef(anchor.id, element)
               }}
               onClick={(event) => {
                 // Pointer activation is handled after the controls' pointer
-                // gesture settles. This path is for Enter/Space and assistive
-                // technology, whose synthetic click has detail 0.
+                // gesture settles. This path is for assistive technology,
+                // whose synthetic click has detail 0.
                 if (event.detail === 0) {
+                  inspection.selectAnchor(annotation.id, anchor.id)
+                }
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
                   inspection.selectAnchor(annotation.id, anchor.id)
                 }
               }}
@@ -137,14 +169,28 @@ export function HotspotLayer({ inspection }: HotspotLayerProps) {
   )
 }
 
-export function AnnotationCards({ inspection }: AnnotationCardsProps) {
+export function AnnotationCards({ inspection, compact }: AnnotationCardsProps) {
+  useEffect(() => {
+    if (!inspection.cardOverflow) {
+      return
+    }
+
+    document
+      .querySelector('.annotation-card--active')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [inspection.activeAnnotationId, inspection.cardOverflow])
+
   if (!inspection.hasOpenCards) {
     return null
   }
 
   return (
     <div
-      className="ingenuity-viewer__cards"
+      className={`ingenuity-viewer__cards${
+        compact ? ' ingenuity-viewer__cards--compact' : ''
+      }${
+        inspection.cardOverflow ? ' ingenuity-viewer__cards--overflow' : ''
+      }`}
       role="region"
       aria-label="Component details"
       onScroll={() => {

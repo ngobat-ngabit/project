@@ -22,6 +22,8 @@ export interface AnnotationAnchor {
   representative: boolean
   /** Present for mesh-based anchors; missing meshes fall back to the normalized position. */
   meshName?: string
+  /** Short disclosure shown in the card so the anchor's basis is explicit. */
+  anchorNote: string
 }
 
 export interface Annotation {
@@ -34,7 +36,7 @@ export interface Annotation {
 }
 
 export const CATEGORY_LABELS: Record<AnnotationCategory, string> = {
-  rotors: 'Rotor system',
+  rotors: 'Propulsion',
   antenna: 'Communications',
   solar: 'Power',
   batteries: 'Power',
@@ -50,6 +52,8 @@ const SOURCES = {
     'https://science.nasa.gov/photojournal/mars-helicopters-solar-array-as-seen-by-perseverances-mastcam-z/',
   buildHelicopter:
     'https://www.nasa.gov/wp-content/uploads/2020/06/build_your_own_mars_helicopter.pdf',
+  antennaPodcast:
+    'https://www.jpl.nasa.gov/podcasts/on-a-mission-season-1/season-4-mars-rovers/episode-7-flying-with-ingenuity-the-mars-helicopter',
   flightSensors:
     'https://www.nasa.gov/missions/mars-2020-perseverance/ingenuity-helicopter/nasas-ingenuity-mars-helicopter-captures-video-of-record-flight/',
 } as const
@@ -69,6 +73,7 @@ export const annotations: readonly Annotation[] = [
         anchorSource: 'mesh',
         representative: false,
         meshName: 'rotors_01',
+        anchorNote: 'Model mesh anchor: the upper rotor assembly.',
       },
       {
         id: 'rotor-lower',
@@ -77,6 +82,7 @@ export const annotations: readonly Annotation[] = [
         anchorSource: 'mesh',
         representative: false,
         meshName: 'rotors_02',
+        anchorNote: 'Model mesh anchor: the lower rotor assembly.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft, SOURCES.quickFacts],
@@ -91,12 +97,14 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'antenna-mount',
         label: 'antenna mounting area',
-        position: [0.442, 0.999, 0.652],
+        position: [0.455, 0.869, 0.59],
         anchorSource: 'manual',
         representative: true,
+        anchorNote:
+          'Representative mounting area; the model does not include the antenna mast.',
       },
     ],
-    sourceUrls: [SOURCES.spacecraft, SOURCES.buildHelicopter],
+    sourceUrls: [SOURCES.spacecraft, SOURCES.antennaPodcast, SOURCES.buildHelicopter],
   },
   {
     id: 'solar',
@@ -108,10 +116,11 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'solar-panel',
         label: 'solar array',
-        position: [0.562, 0.999, 0.389],
+        position: [0.548, 0.869, 0.425],
         anchorSource: 'mesh',
         representative: false,
         meshName: 'solar_panel',
+        anchorNote: 'Model mesh anchor: the visible solar-array surface.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft, SOURCES.solarArray],
@@ -126,9 +135,11 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'battery-pack',
         label: 'battery pack location inside the fuselage',
-        position: [0.589, 0.32, 0.466],
+        position: [0.58, 0.34, 0.5],
         anchorSource: 'manual',
         representative: true,
+        anchorNote:
+          'Representative internal location; no separate battery mesh is visible.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft, SOURCES.solarArray],
@@ -143,10 +154,12 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'fuselage',
         label: 'fuselage',
-        position: [0.502, 0.474, 0.586],
+        position: [0.5, 0.4, 0.568],
         anchorSource: 'mesh',
         representative: false,
         meshName: 'bus',
+        anchorNote:
+          'Model mesh anchor: the fuselage; internal avionics are not separately modeled.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft],
@@ -161,10 +174,12 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'leg-front-right',
         label: 'front right landing leg',
-        position: [0.75, 0.216, 0.712],
+        position: [0.81, 0.07, 0.77],
         anchorSource: 'mesh',
         representative: true,
         meshName: 'leg_03',
+        anchorNote:
+          'Modeled leg anchor; one leg represents the four-leg set.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft],
@@ -179,9 +194,11 @@ export const annotations: readonly Annotation[] = [
       {
         id: 'camera-bay',
         label: 'camera and sensor bay on the lower front edge',
-        position: [0.502, 0.268, 0.586],
+        position: [0.535, 0.263, 0.568],
         anchorSource: 'manual',
         representative: true,
+        anchorNote:
+          'Representative lower-front-edge marker; the downward-facing camera is underneath.',
       },
     ],
     sourceUrls: [SOURCES.spacecraft, SOURCES.flightSensors],
@@ -246,6 +263,14 @@ export function validateAnnotations(entries: readonly Annotation[] = annotations
 
       if (!anchor.label.trim()) {
         issues.push(`${anchor.id}: anchor label is empty.`)
+      }
+
+      if (anchor.anchorSource !== 'mesh' && anchor.anchorSource !== 'manual') {
+        issues.push(`${anchor.id}: anchorSource must be "mesh" or "manual".`)
+      }
+
+      if (!anchor.anchorNote.trim()) {
+        issues.push(`${anchor.id}: anchorNote is empty.`)
       }
 
       if (
