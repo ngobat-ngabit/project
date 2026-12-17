@@ -8,7 +8,7 @@ import {
   MathUtils,
   PerspectiveCamera,
   PMREMGenerator,
-  Raycaster,
+  Quaternion,
   Scene,
   SRGBColorSpace,
   Vector3,
@@ -52,7 +52,7 @@ interface ViewerController {
 interface CameraTransition {
   startedAt: number
   fromDirection: Vector3
-  toDirection: Vector3
+  rotation: Quaternion
   fromDistance: number
   toDistance: number
 }
@@ -127,6 +127,7 @@ export function useThreeViewer(
     let modelRadius = 0
     let cameraTransition: CameraTransition | null = null
     const transitionDirection = new Vector3()
+    const transitionStep = new Quaternion()
 
     function canRender(): boolean {
       return !disposed && !contextLost && documentVisible && stageVisible
@@ -162,7 +163,9 @@ export function useThreeViewer(
         )
         const direction = transitionDirection
           .copy(cameraTransition.fromDirection)
-          .lerp(cameraTransition.toDirection, progress)
+          .applyQuaternion(
+            transitionStep.identity().slerp(cameraTransition.rotation, progress),
+          )
           .normalize()
         const distance = MathUtils.lerp(
           cameraTransition.fromDistance,
@@ -314,7 +317,7 @@ export function useThreeViewer(
       cameraTransition = {
         startedAt: performance.now(),
         fromDirection: fromDirection.clone(),
-        toDirection,
+        rotation: new Quaternion().setFromUnitVectors(fromDirection, toDirection),
         fromDistance: currentDistance,
         toDistance,
       }
@@ -554,16 +557,6 @@ export function useThreeViewer(
           modelRoot,
           canvas: renderer.domElement,
           bounds: new Box3().setFromObject(modelRoot),
-        }
-
-        if (import.meta.env.DEV) {
-          Object.assign(window, {
-            __ingenuityDebug: {
-              handle: sceneHandleRef.current,
-              Raycaster,
-              Vector3,
-            },
-          })
         }
 
         resize()

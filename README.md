@@ -31,6 +31,7 @@ npx tsc --noEmit # Type check
 - `src/hooks/useThreeViewer.ts` — Three.js lifecycle, controls, render-on-demand, camera API.
 - `src/three/loadIngenuityModel.ts` — validated GLB fetch, optional Draco/Meshopt decoders, centering.
 - `src/three/cameraFit.ts` — bounding-sphere camera fit.
+- `src/three/cameraFocus.ts` — cancellable selection-driven camera direction/distance.
 - `src/three/dispose.ts` — GPU resource disposal.
 - `src/types/viewer.ts` — viewer and camera types.
 - `public/models/ingenuity.glb` — NASA 3D Resources model (see `public/models/README.md`).
@@ -38,8 +39,9 @@ npx tsc --noEmit # Type check
 
 ## Camera API
 
-`useThreeViewer` returns `resetCamera()`, `zoomBy(factor)`, and `subscribeCameraChange(listener)`, plus
-the current phase, error state, and `retry()`.
+`useThreeViewer` returns `resetCamera()`, `zoomBy(factor)`, `focusCamera(worldPosition)`, and
+`subscribeCameraChange(listener)`, plus the current phase, error state, and `retry()`. Manual camera
+input cancels a focus transition; `prefers-reduced-motion` disables it.
 
 ## Model credit
 
